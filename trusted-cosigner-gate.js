@@ -122,7 +122,18 @@ const REQUIRED_UTXOREF_FILES = [
 	'verify.js'
 ].map((name) => `bitvm3/utxo_referee/${name}`);
 
+function hasExactKeys(value, names) {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const actual = Object.keys(value).sort();
+	const expected = [...names].sort();
+	if (actual.length !== expected.length) return false;
+	return actual.every((key, index) => key === expected[index]);
+}
+
 function canonicalStringify(value) {
+	if (typeof value === 'number' && !Number.isFinite(value)) {
+		throw new Error('non-finite numbers are not canonical');
+	}
 	if (value === null || typeof value === 'boolean' || typeof value === 'number' ||
 		typeof value === 'string') {
 		return JSON.stringify(value);
@@ -228,7 +239,7 @@ function normalizeArtifactMaterial(value) {
 		'kind', 'claimInputBase64', 'proofArtifactBase64',
 		'shinigamiArtifactBase64'
 	];
-	if (Object.keys(value).sort().join('|') !== [...names].sort().join('|')) {
+	if (!hasExactKeys(value, names)) {
 		throw new Error('artifact byte material has an unexpected field');
 	}
 	if (value.kind !== 'bark_bitvm_verifier_artifact_bytes_v1') {
@@ -260,7 +271,7 @@ function normalizeAttestationContext(value) {
 		throw new Error('verifier request context must be an object');
 	}
 	const names = ['policyHash', 'network', 'caseId', 'requestNonce'];
-	if (Object.keys(value).sort().join('|') !== [...names].sort().join('|')) {
+	if (!hasExactKeys(value, names)) {
 		throw new Error('verifier request context has an unexpected field');
 	}
 	for (const name of ['policyHash', 'requestNonce']) {
@@ -284,7 +295,7 @@ function normalizeArtifactBundle(value) {
 		'kind', 'claimInputSha256', 'proofArtifactSha256',
 		'shinigamiArtifactSha256'
 	];
-	if (Object.keys(value).sort().join('|') !== [...names].sort().join('|')) {
+	if (!hasExactKeys(value, names)) {
 		throw new Error('artifact bundle has an unexpected field');
 	}
 	if (value.kind !== 'bark_bitvm_verifier_artifacts_v1') {
@@ -389,8 +400,7 @@ function verifyIndependentAttestation(
 			'caseId', 'requestNonce', 'artifactBundleSha256',
 			'claimInputSha256', 'facts', 'signature'
 		];
-		if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation) ||
-			Object.keys(attestation).sort().join('|') !== [...names].sort().join('|')) {
+		if (!hasExactKeys(attestation, names)) {
 			throw new Error('verifier attestation has an unexpected schema');
 		}
 		if (attestation.kind !== 'bark_bitvm_independent_verifier_attestation_v1' ||
@@ -456,8 +466,10 @@ function loadPinnedApis(repoInput) {
 	if (head.status !== 0 || head.stdout.trim() !== PINNED_UTXOREF_COMMIT) {
 		throw new Error('UTXORef HEAD is not the pinned commit');
 	}
-	const diff = runGit(repo, ['diff', '--quiet', PINNED_UTXOREF_COMMIT, '--', ...REQUIRED_UTXOREF_FILES]);
-	if (diff.status !== 0) {
+	const status = runGit(repo, [
+		'status', '--porcelain', '--untracked-files=all', '--', ...REQUIRED_UTXOREF_FILES
+	]);
+	if (status.status !== 0 || status.stdout.trim() !== '') {
 		throw new Error('the loaded UTXORef dependency closure differs from the pinned commit');
 	}
 	for (const relative of REQUIRED_UTXOREF_FILES) {
@@ -503,7 +515,7 @@ function normalizeFacts(value, fieldName = 'facts') {
 		if (typeof value[key] !== 'boolean') throw new Error(`${fieldName}.${key} must be boolean`);
 		normalized[key] = value[key];
 	}
-	if (Object.keys(value).sort().join('|') !== [...FACT_KEYS].sort().join('|')) {
+	if (!hasExactKeys(value, FACT_KEYS)) {
 		throw new Error(`${fieldName} has an unexpected fact label`);
 	}
 	return normalized;
@@ -543,7 +555,10 @@ function makePolicy(coreInput) {
 }
 
 function policyValidation(proposed, trusted) {
-	if (!proposed || proposed.kind !== trusted.kind || proposed.version !== trusted.version) {
+	if (!hasExactKeys(proposed, ['kind', 'version', 'core', 'policyHash'])) {
+		return { ok: false, reason: 'proposed policy has an unexpected schema' };
+	}
+	if (proposed.kind !== trusted.kind || proposed.version !== trusted.version) {
 		return { ok: false, reason: 'wrong policy kind or version' };
 	}
 	const selfHash = taggedHash(POLICY_DOMAIN, proposed.core);
@@ -859,7 +874,9 @@ function createTrustedGate(apis, operatorXonly, verifierIdentity) {
 			proposal.requestNonce,
 			policy.core.challengerXonly
 		);
-		const expectedClaim = policy.core.claimInputs[proposal.caseId];
+		const expectedClaim = Object.prototype.hasOwnProperty.call(
+			policy.core.claimInputs, proposal.caseId
+		) ? policy.core.claimInputs[proposal.caseId] : null;
 		if (!expectedClaim || claimInputSha256 !== expectedClaim.sha256 ||
 			claimInputSha256 !== attestationCheck.artifactBundle.claimInputSha256) {
 			return reject(
@@ -1395,9 +1412,24 @@ function main() {
 	console.log(JSON.stringify(runMatrix(apis), null, 2));
 }
 
-try {
-	main();
-} catch (error) {
-	console.error(`trusted-cosigner-gate failed: ${error.message}`);
-	process.exitCode = 1;
+if (require.main === module) {
+	try {
+		main();
+	} catch (error) {
+		console.error(`trusted-cosigner-gate failed: ${error.message}`);
+		process.exitCode = 1;
+	}
 }
+
+module.exports = {
+	hasExactKeys,
+	canonicalStringify,
+	normalizeArtifactMaterial,
+	normalizeArtifactBundle,
+	normalizeAttestationContext,
+	normalizeFacts,
+	policyValidation,
+	makePolicy,
+	createIndependentVerifier,
+	verifyIndependentAttestation
+};
