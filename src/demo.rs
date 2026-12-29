@@ -183,6 +183,22 @@ pub fn build_envelope_with_nonce(case: DemoCase, contract_nonce: [u8; 32]) -> Ba
 }
 
 pub fn validate_host(envelope: &BarkSpendEnvelopeV1) -> HostValidation {
+    if let Err(error) = envelope.encode() {
+        return HostValidation::failure(
+            false,
+            format!("envelope violates canonical encoding limits: {error}"),
+        );
+    }
+    let expected_pins = artifact_pins();
+    if envelope.pins.shinigami_program != expected_pins.shinigami_program
+        || envelope.pins.cairo_program != expected_pins.cairo_program
+        || envelope.pins.stwo_policy != expected_pins.stwo_policy
+    {
+        return HostValidation::failure(
+            false,
+            "envelope artifact pins do not match pinned Shinigami/Cairo/STWO policy",
+        );
+    }
     let vtxo = match Vtxo::<Full>::deserialize(&envelope.protocol_vtxo) {
         Ok(value) => value,
         Err(error) => {
@@ -247,17 +263,36 @@ pub fn validate_host(envelope: &BarkSpendEnvelopeV1) -> HostValidation {
         return HostValidation::failure(true, "CSV requires transaction version two or later");
     }
     let sequence = spend.input[0].sequence.to_consensus_u32();
+    let required_relative_blocks = sequence & 0xffff;
     if sequence & (1 << 31) != 0
         || sequence & (1 << 22) != 0
-        || sequence & 0xffff < u32::from(vtxo.exit_delta())
+        || required_relative_blocks < u32::from(vtxo.exit_delta())
     {
         return HostValidation::failure(true, "input sequence does not satisfy the Bark block CSV");
     }
+    // Enforce BIP68 relative locktime against the actual transaction sequence, not just the script minimum.
     let maturity = envelope
         .prevout_confirmed_height
-        .checked_add(u32::from(vtxo.exit_delta()));
+        .checked_add(required_relative_blocks);
     if maturity.is_none() || envelope.chain_height < maturity.unwrap() {
         return HostValidation::failure(true, "chain-height context is not CSV-mature");
+    }
+    // Since sequence != Sequence::MAX, nLockTime is active under Bitcoin consensus.
+    match spend.lock_time {
+        LockTime::Blocks(height) => {
+            if height.to_consensus_u32() > envelope.chain_height {
+                return HostValidation::failure(
+                    true,
+                    "spend nLockTime height is not final at chain_height",
+                );
+            }
+        }
+        LockTime::Seconds(_) => {
+            return HostValidation::failure(
+                true,
+                "time-based nLockTime cannot be validated without median-time-past",
+            );
+        }
     }
     let output_sum = spend
         .output
@@ -520,17 +555,21 @@ fn oracle_announcement_digest(event_id: &[u8; 32], payouts: &[Payout]) -> [u8; 3
 fn oracle_attestation_digest(event_id: &[u8; 32], outcome: &[u8], payouts: &[Payout]) -> [u8; 32] {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(event_id);
-    bytes.extend_from_slice(&(outcome.len() as u32).to_le_bytes());
+    let outcome_len = u32::try_from(outcome.len()).expect("oracle outcome length fits u32");
+    bytes.extend_from_slice(&outcome_len.to_le_bytes());
     bytes.extend_from_slice(outcome);
     encode_payouts(&mut bytes, payouts);
     tagged_sha256("BarkZkBitvm/OracleAttestationV1", &bytes)
 }
 
 fn encode_payouts(out: &mut Vec<u8>, payouts: &[Payout]) {
-    out.extend_from_slice(&(payouts.len() as u32).to_le_bytes());
+    let payout_count = u32::try_from(payouts.len()).expect("payout count fits u32");
+    out.extend_from_slice(&payout_count.to_le_bytes());
     for payout in payouts {
         out.extend_from_slice(&payout.amount_sats.to_le_bytes());
-        out.extend_from_slice(&(payout.script_pubkey.len() as u32).to_le_bytes());
+        let script_len =
+            u32::try_from(payout.script_pubkey.len()).expect("payout script length fits u32");
+        out.extend_from_slice(&script_len.to_le_bytes());
         out.extend_from_slice(&payout.script_pubkey);
     }
 }
@@ -601,6 +640,87 @@ mod tests {
             outcome[0] ^= 1;
         }
         assert!(!validate_host(&changed).exact_spend_valid);
+    }
+
+    #[test]
+    fn rejects_substituted_artifact_pins() {
+        let base = build_envelope_with_nonce(DemoCase::OwnerExitAllow, [4; 32]);
+        for mutate in [
+            (|e: &mut BarkSpendEnvelopeV1| e.pins.shinigami_program[0] ^= 1)
+                as fn(&mut BarkSpendEnvelopeV1),
+            |e: &mut BarkSpendEnvelopeV1| e.pins.cairo_program[0] ^= 1,
+            |e: &mut BarkSpendEnvelopeV1| e.pins.stwo_policy[0] ^= 1,
+        ] {
+            let mut tampered = base.clone();
+            mutate(&mut tampered);
+            let res = validate_host(&tampered);
+            assert!(!res.exact_spend_valid);
+            assert!(res.reason.contains("artifact pins"));
+        }
+    }
+
+    #[test]
+    fn rejects_immature_higher_bip68_sequence_and_nonfinal_locktime() {
+        let vtxo = &VTXO_VECTORS.board_vtxo;
+        let owner = keypair(BOARD_OWNER_SECRET);
+        let script =
+            ark::scripts::delayed_sign(vtxo.exit_delta(), vtxo.user_pubkey().x_only_public_key().0);
+        let control = vtxo
+            .output_taproot()
+            .control_block(&(script.clone(), LeafVersion::TapScript))
+            .unwrap();
+        let leaf_hash = TapLeafHash::from_script(&script, LeafVersion::TapScript);
+        let prevouts = [vtxo.txout()];
+
+        let sign_tx = |mut tx: Transaction| -> Vec<u8> {
+            let sighash = SighashCache::new(&tx)
+                .taproot_script_spend_signature_hash(
+                    0,
+                    &Prevouts::All(&prevouts),
+                    leaf_hash,
+                    TapSighashType::Default,
+                )
+                .unwrap();
+            let sig = SECP
+                .sign_schnorr_no_aux_rand(&Message::from_digest(sighash.to_byte_array()), &owner);
+            let mut witness = Witness::new();
+            witness.push(sig.as_ref());
+            witness.push(script.as_bytes());
+            witness.push(control.serialize());
+            tx.input[0].witness = witness;
+            serialize(&tx)
+        };
+
+        // Case 1: sequence requires exit_delta + 10 blocks, but chain_height only covers exit_delta.
+        let mut high_seq = build_envelope_with_nonce(DemoCase::OwnerExitAllow, [5; 32]);
+        let mut tx: Transaction = deserialize(&high_seq.spend_transaction).unwrap();
+        tx.input[0].sequence = Sequence::from_height(vtxo.exit_delta() + 10);
+        high_seq.spend_transaction = sign_tx(tx);
+        let res = validate_host(&high_seq);
+        assert!(!res.exact_spend_valid);
+        assert!(res.reason.contains("CSV-mature"));
+
+        // Advancing chain_height by 10 blocks satisfies the higher BIP68 sequence.
+        high_seq.chain_height += 10;
+        assert!(validate_host(&high_seq).exact_spend_valid);
+
+        // Case 2: future height-based nLockTime must be rejected.
+        let mut future_lock = build_envelope_with_nonce(DemoCase::OwnerExitAllow, [6; 32]);
+        let mut tx: Transaction = deserialize(&future_lock.spend_transaction).unwrap();
+        tx.lock_time = LockTime::from_height(future_lock.chain_height + 1).unwrap();
+        future_lock.spend_transaction = sign_tx(tx);
+        let res = validate_host(&future_lock);
+        assert!(!res.exact_spend_valid);
+        assert!(res.reason.contains("nLockTime"));
+
+        // Case 3: time-based nLockTime cannot be validated without MTP and must fail closed.
+        let mut time_lock = build_envelope_with_nonce(DemoCase::OwnerExitAllow, [7; 32]);
+        let mut tx: Transaction = deserialize(&time_lock.spend_transaction).unwrap();
+        tx.lock_time = LockTime::from_time(1_700_000_000).unwrap();
+        time_lock.spend_transaction = sign_tx(tx);
+        let res = validate_host(&time_lock);
+        assert!(!res.exact_spend_valid);
+        assert!(res.reason.contains("time-based nLockTime"));
     }
 
     #[test]

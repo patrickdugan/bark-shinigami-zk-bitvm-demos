@@ -283,3 +283,45 @@ fn independent_failures_accumulate_in_one_report() {
     assert_eq!(assessment.verdict, FeasibilityVerdict::Rejected);
     assert_eq!(assessment.failures.len(), 4, "{assessment:#?}");
 }
+
+#[test]
+fn rejects_non_canonical_public_scalar_zero_resources_and_empty_or_zero_fingerprints() {
+    let mut non_canonical = candidate(TargetProfile::Signet);
+    non_canonical.fixed_bindings.expected_public_scalar = [0xff; 32];
+    assert_rejected_with(&non_canonical, |f| {
+        matches!(f, GateFailure::NonCanonicalExpectedPublicScalar)
+    });
+
+    let mut zero_steps = candidate(TargetProfile::Signet);
+    zero_steps.resources.executed_steps = Some(0);
+    assert_rejected_with(&zero_steps, |f| {
+        matches!(f, GateFailure::ZeroResourceObservation("executed_steps"))
+    });
+
+    let mut zero_mem = candidate(TargetProfile::Signet);
+    zero_mem.resources.peak_memory_bytes = Some(0);
+    assert_rejected_with(&zero_mem, |f| {
+        matches!(f, GateFailure::ZeroResourceObservation("peak_memory_bytes"))
+    });
+
+    let mut empty_setup = candidate(TargetProfile::Signet);
+    empty_setup.watcher.setup_key_fingerprints.clear();
+    assert_rejected_with(&empty_setup, |f| {
+        matches!(f, GateFailure::MissingSetupKeyFingerprints)
+    });
+
+    let mut zero_setup = candidate(TargetProfile::Signet);
+    zero_setup.watcher.setup_key_fingerprints.push([0; 32]);
+    assert_rejected_with(&zero_setup, |f| {
+        matches!(f, GateFailure::ZeroKeyFingerprint("setup_key_fingerprints"))
+    });
+
+    let mut zero_challenger = candidate(TargetProfile::Signet);
+    zero_challenger.watcher.challenger_key_fingerprint = Some([0; 32]);
+    assert_rejected_with(&zero_challenger, |f| {
+        matches!(
+            f,
+            GateFailure::ZeroKeyFingerprint("challenger_key_fingerprint")
+        )
+    });
+}

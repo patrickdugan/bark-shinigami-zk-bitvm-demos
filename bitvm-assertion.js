@@ -131,9 +131,15 @@ function gitHead(repo) {
 }
 
 function requireCleanPaths(repo, paths, label) {
-	const result = spawnSync('git', ['-C', repo, 'diff', '--quiet', 'HEAD', '--', ...paths]);
+	const result = spawnSync(
+		'git',
+		['-C', repo, 'status', '--porcelain', '--untracked-files=all', '--', ...paths],
+		{ encoding: 'utf8' }
+	);
 	if (result.error) fail(`${label} git check failed: ${result.error.message}`);
-	if (result.status !== 0) fail(`${label} relevant files differ from pinned HEAD`);
+	if (result.status !== 0 || (result.stdout || '').trim() !== '') {
+		fail(`${label} relevant files differ from pinned HEAD or contain untracked files`);
+	}
 }
 
 function loadApis(repo) {
@@ -154,13 +160,28 @@ function loadApis(repo) {
 
 function feltFromLimbs(limbs) {
 	if (!Array.isArray(limbs) || limbs.length !== 8) fail('invalid STWO felt limbs');
-	return limbs.reduceRight((value, limb) => (value << 32n) + BigInt(limb), 0n);
+	let value = 0n;
+	for (let index = limbs.length - 1; index >= 0; index -= 1) {
+		const limb = limbs[index];
+		if (typeof limb !== 'number' || !Number.isInteger(limb) || limb < 0 || limb > 0xffffffff) {
+			fail(`STWO felt limb ${index} is not a canonical u32`);
+		}
+		value = (value << 32n) + BigInt(limb);
+	}
+	if (value >= CAIRO_PRIME) fail('STWO felt value exceeds CAIRO_PRIME');
+	return value;
 }
 
 function parseExecutableFelt(encoded) {
+	if (typeof encoded !== 'string' || !/^-?0x[0-9a-fA-F]+$/.test(encoded)) {
+		fail('malformed executable felt encoding');
+	}
 	const value = encoded.startsWith('-0x')
 		? -BigInt(`0x${encoded.slice(3)}`)
 		: BigInt(encoded);
+	if (value >= CAIRO_PRIME || value <= -CAIRO_PRIME) {
+		fail('executable felt out of canonical range');
+	}
 	return value < 0n ? value + CAIRO_PRIME : value;
 }
 
@@ -171,7 +192,7 @@ function canonicalCairoJson(fields) {
 
 function verifyReceipt(receipt, expected) {
 	if (receipt.schema !== 'bark-shinigami-composed-demo-v2') fail('unsupported receipt schema');
-	if (!CASES[receipt.case_id]) fail('unknown demo case');
+	if (!Object.prototype.hasOwnProperty.call(CASES, receipt.case_id)) fail('unknown demo case');
 	if (receipt.claim.cairo_source_sha256 !== EXPECTED_CAIRO_SOURCE_SHA256) {
 		fail('receipt Cairo source pin mismatch');
 	}
@@ -455,7 +476,9 @@ function main() {
 	const args = parseArgs(process.argv.slice(2));
 	const receiptBytes = fs.readFileSync(args.receipt);
 	const receipt = JSON.parse(receiptBytes.toString('utf8'));
-	const expected = CASES[receipt.case_id];
+	const expected = Object.prototype.hasOwnProperty.call(CASES, receipt.case_id)
+		? CASES[receipt.case_id]
+		: null;
 	if (!expected) fail('unknown demo case');
 	const checks = {
 		claim: verifyReceipt(receipt, expected),
@@ -476,9 +499,17 @@ function main() {
 	);
 }
 
-try {
-	main();
-} catch (error) {
-	console.error(`bitvm-assertion demo failed: ${error.message}`);
-	process.exit(1);
+if (require.main === module) {
+	try {
+		main();
+	} catch (error) {
+		console.error(`bitvm-assertion demo failed: ${error.message}`);
+		process.exit(1);
+	}
 }
+
+module.exports = {
+	feltFromLimbs,
+	parseExecutableFelt,
+	requireCleanPaths
+};

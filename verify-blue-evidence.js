@@ -31,6 +31,9 @@ const REQUIRED_UTXOREF_FILES = [
 ].map((name) => `bitvm3/utxo_referee/${name}`);
 
 function canonicalStringify(value) {
+	if (typeof value === 'number' && !Number.isFinite(value)) {
+		throw new Error('non-finite numbers are not canonical');
+	}
 	if (value === null || typeof value === 'boolean' || typeof value === 'number' ||
 		typeof value === 'string') return JSON.stringify(value);
 	if (Array.isArray(value)) return `[${value.map(canonicalStringify).join(',')}]`;
@@ -153,12 +156,17 @@ function verifyEvidence(input, utxorefRepo) {
 	assert.equal(attestation.policyHash, policyHash);
 	assert.equal(attestation.network, blue.policyCore.network);
 	assert.equal(attestation.caseId, 'honest_true');
+	assert.equal(typeof attestation.requestNonce, 'string');
+	assert.match(attestation.requestNonce, /^[0-9a-f]{64}$/, 'requestNonce must be 32-byte lowercase hex');
 	assert.equal(attestation.requestNonce, blue.honestReceipt.requestNonce);
 	assert.equal(attestation.artifactBundleSha256, artifactBundleSha256);
 	assert.equal(attestation.claimInputSha256, bundle.claimInputSha256);
+	assert.equal(typeof signature, 'string', 'attestation signature must be string');
+	assert.match(signature, /^[0-9a-f]{128}$/, 'attestation signature must be 64-byte lowercase hex');
 	const verifierKey = crypto.createPublicKey(blue.policyCore.factProvider.publicKeyPem);
 	const verifierKeyId = sha256Hex(verifierKey.export({ type: 'spki', format: 'der' }));
 	assert.equal(verifierKeyId, blue.policy.factProviderKeyId);
+	assert.equal(verifierKeyId, blue.policyCore.factProvider.keyId);
 	assert.equal(verifierKeyId, attestation.verifierKeyId);
 	assert.equal(
 		crypto.verify(
@@ -207,6 +215,33 @@ function verifyEvidence(input, utxorefRepo) {
 	assert.equal(graphCheck.fraudCount, 0);
 	assert.equal(canonicalStringify(graphCheck), canonicalStringify(transcript.graphVerification));
 	assert.equal(graphCheck.graphHash, blue.honestReceipt.graphHash);
+	// Bind the verified graph's keys, timelocks, circuit, and settlement outputs to the pinned policy.
+	assert.equal(transcript.graph.template.network, blue.policyCore.network);
+	assert.equal(transcript.graph.template.operatorXonly, blue.policyCore.operatorXonly);
+	assert.equal(transcript.graph.template.challengerXonly, blue.policyCore.challengerXonly);
+	assert.notEqual(blue.policyCore.operatorXonly, blue.policyCore.challengerXonly);
+	assert.equal(transcript.graph.template.challengeCsvBlocks, blue.policyCore.challengeCsvBlocks);
+	assert.equal(transcript.graph.template.recoveryCsvBlocks, blue.policyCore.recoveryCsvBlocks);
+	assert.equal(
+		canonicalStringify(transcript.graph.template.expectedInputs),
+		canonicalStringify(blue.policyCore.circuit.expectedInputs)
+	);
+	assert.equal(transcript.graph.publicTrace.circuitId, blue.policyCore.circuit.id);
+	assert.equal(transcript.graph.template.assertionTreeRoot, blue.honestReceipt.assertionTreeRoot);
+	assert.equal(transcript.graph.settlementPath.sighash, blue.honestReceipt.settlementSighash);
+	assert.equal(
+		transcript.graph.settlementPath.operatorSignature,
+		blue.honestReceipt.operatorSignature
+	);
+	assert.equal(
+		transcript.graph.settlementPath.challengerSignature,
+		blue.honestReceipt.challengerSignature
+	);
+	assert.equal(blue.policy.operatorXonly, blue.policyCore.operatorXonly);
+	assert.equal(blue.policy.challengerXonly, blue.policyCore.challengerXonly);
+	assert.equal(blue.policy.stateSignerKeyId, blue.policyCore.stateSigner.keyId);
+	assert.equal(blue.policy.challengeCsvBlocks, blue.policyCore.challengeCsvBlocks);
+	assert.equal(blue.policy.recoveryCsvBlocks, blue.policyCore.recoveryCsvBlocks);
 
 	return {
 		schema: 'bark-bitvm-blue-evidence-independent-audit-v1',
@@ -226,10 +261,19 @@ function verifyEvidence(input, utxorefRepo) {
 	};
 }
 
-try {
-	const args = parseArgs(process.argv.slice(2));
-	process.stdout.write(`${JSON.stringify(verifyEvidence(args.input, args.utxorefRepo), null, 2)}\n`);
-} catch (error) {
-	process.stderr.write(`verify-blue-evidence failed: ${error.message}\n`);
-	process.exitCode = 1;
+if (require.main === module) {
+	try {
+		const args = parseArgs(process.argv.slice(2));
+		process.stdout.write(`${JSON.stringify(verifyEvidence(args.input, args.utxorefRepo), null, 2)}\n`);
+	} catch (error) {
+		process.stderr.write(`verify-blue-evidence failed: ${error.message}\n`);
+		process.exitCode = 1;
+	}
 }
+
+module.exports = {
+	canonicalStringify,
+	exactKeys,
+	canonicalBase64Bytes,
+	verifyEvidence
+};

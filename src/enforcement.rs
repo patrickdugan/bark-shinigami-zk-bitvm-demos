@@ -34,6 +34,14 @@ impl TimingPolicy {
     };
 
     pub fn validate(self) -> bool {
+        if self.challenge_blocks == 0
+            || self.response_window_blocks == 0
+            || self.response_rounds == 0
+            || self.reorg_margin_blocks == 0
+            || self.emergency_recovery_height_delta > u32::from(u16::MAX)
+        {
+            return false;
+        }
         let dispute = self
             .response_window_blocks
             .checked_mul(self.response_rounds)
@@ -100,6 +108,8 @@ pub fn decide(evidence: EnforcementEvidence) -> EnforcementDecision {
         && evidence.all_transactions_standard
         && evidence.fresh_permissionless_watcher_exercised
         && evidence.challenge_window_elapsed
+        && !evidence.invalid_claim_challenged
+        && !evidence.disprove_confirmed
         && !evidence.all_watchers_offline;
     if every_take_gate {
         EnforcementDecision::OperatorTake
@@ -182,5 +192,37 @@ mod tests {
             decide(invalid),
             EnforcementDecision::OfflineWatcherAssumptionFailure
         );
+    }
+
+    #[test]
+    fn timing_policy_rejects_zero_windows_and_non_bip68_deltas() {
+        let zero = TimingPolicy {
+            challenge_blocks: 0,
+            response_window_blocks: 0,
+            response_rounds: 0,
+            reorg_margin_blocks: 0,
+            operator_take_height_delta: 0,
+            emergency_recovery_height_delta: 1,
+        };
+        assert!(!zero.validate());
+
+        let mut no_margin = TimingPolicy::REGTEST;
+        no_margin.reorg_margin_blocks = 0;
+        assert!(!no_margin.validate());
+
+        let mut exceeds_bip68 = TimingPolicy::SIGNET;
+        exceeds_bip68.emergency_recovery_height_delta = u32::from(u16::MAX) + 1;
+        assert!(!exceeds_bip68.validate());
+    }
+
+    #[test]
+    fn contradictory_disprove_evidence_fails_closed_even_when_statement_valid() {
+        let mut disputed = complete();
+        disputed.disprove_confirmed = true;
+        assert_eq!(decide(disputed), EnforcementDecision::FailClosed);
+
+        let mut challenged = complete();
+        challenged.invalid_claim_challenged = true;
+        assert_eq!(decide(challenged), EnforcementDecision::FailClosed);
     }
 }

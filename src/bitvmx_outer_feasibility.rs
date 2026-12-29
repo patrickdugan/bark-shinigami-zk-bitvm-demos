@@ -20,6 +20,12 @@ pub const SIGNET_MEMORY_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 pub const REGTEST_STEP_LIMIT: u64 = 1_u64 << 31;
 pub const REGTEST_MEMORY_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 
+// Canonical BN254 scalar-field modulus (big-endian) to reject modular aliases.
+const BN254_SCALAR_MODULUS_BE: [u8; 32] = [
+    0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
+    0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91, 0x43, 0xe1, 0xf5, 0x93, 0xf0, 0x00, 0x00, 0x01,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetProfile {
     Regtest,
@@ -127,7 +133,9 @@ pub enum GateFailure {
         actual: [u8; 4],
     },
     MissingFixedBinding(&'static str),
+    NonCanonicalExpectedPublicScalar,
     MissingObservation(&'static str),
+    ZeroResourceObservation(&'static str),
     StepLimitExceeded {
         limit: u64,
         observed: u64,
@@ -139,6 +147,8 @@ pub enum GateFailure {
     UnsupportedSyscallsObserved(u32),
     ReachablePanicPathsObserved(u32),
     NonStandardDisputeTransaction,
+    MissingSetupKeyFingerprints,
+    ZeroKeyFingerprint(&'static str),
     ChallengerKeyCommittedDuringSetup,
     ChallengeRequiresSetupAuthorization,
     FreshWatcherChallengeNotExercised,
@@ -208,9 +218,13 @@ pub fn assess(measurement: &FeasibilityMeasurement) -> FeasibilityAssessment {
         "expected_public_scalar",
         &bindings.expected_public_scalar,
     );
+    if bindings.expected_public_scalar >= BN254_SCALAR_MODULUS_BE {
+        failures.push(GateFailure::NonCanonicalExpectedPublicScalar);
+    }
 
     let resources = &measurement.resources;
     match resources.executed_steps {
+        Some(0) => failures.push(GateFailure::ZeroResourceObservation("executed_steps")),
         Some(observed) if observed > measurement.target.step_limit() => {
             failures.push(GateFailure::StepLimitExceeded {
                 limit: measurement.target.step_limit(),
@@ -221,6 +235,7 @@ pub fn assess(measurement: &FeasibilityMeasurement) -> FeasibilityAssessment {
         None => failures.push(GateFailure::MissingObservation("executed_steps")),
     }
     match resources.peak_memory_bytes {
+        Some(0) => failures.push(GateFailure::ZeroResourceObservation("peak_memory_bytes")),
         Some(observed) if observed > measurement.target.memory_limit_bytes() => {
             failures.push(GateFailure::MemoryLimitExceeded {
                 limit: measurement.target.memory_limit_bytes(),
@@ -249,7 +264,21 @@ pub fn assess(measurement: &FeasibilityMeasurement) -> FeasibilityAssessment {
     }
 
     let watcher = &measurement.watcher;
+    if watcher.setup_key_fingerprints.is_empty() {
+        failures.push(GateFailure::MissingSetupKeyFingerprints);
+    } else if watcher
+        .setup_key_fingerprints
+        .iter()
+        .any(|fp| fp.iter().all(|b| *b == 0))
+    {
+        failures.push(GateFailure::ZeroKeyFingerprint("setup_key_fingerprints"));
+    }
     match watcher.challenger_key_fingerprint {
+        Some(key) if key.iter().all(|b| *b == 0) => {
+            failures.push(GateFailure::ZeroKeyFingerprint(
+                "challenger_key_fingerprint",
+            ));
+        }
         Some(key) if watcher.setup_key_fingerprints.contains(&key) => {
             failures.push(GateFailure::ChallengerKeyCommittedDuringSetup);
         }
